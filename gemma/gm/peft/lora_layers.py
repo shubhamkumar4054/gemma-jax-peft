@@ -14,9 +14,19 @@
 
 """NF4-quantized LoRA layers for Gemma 4.
 
-Provides ``NF4QuantizedLoraLinear`` — a linear layer whose frozen base weights
-are stored in 4-bit NormalFloat (NF4) format and are dequantized on the fly.
-A standard LoRA adapter supplies the trainable correction.
+Provides:
+
+* ``NF4QuantizedLoraLinear`` — a dense linear layer whose frozen base weights
+  are stored in 4-bit NormalFloat (NF4) format and are dequantized on the fly.
+* ``NF4QuantizedLoraEinsum`` — the Einsum counterpart for attention projections,
+  supporting arbitrary-dimensional weight tensors with block-wise NF4
+  quantization.
+* ``compute_nf4_indices_and_scales`` — one-shot utility to convert a
+  pre-trained float weight into NF4 storage format.
+* ``compute_nf4_einsum_indices_and_scales`` — same, for arbitrary-shape Einsum
+  weight tensors.
+
+A standard LoRA adapter supplies the trainable correction in both cases.
 """
 
 from __future__ import annotations
@@ -24,6 +34,7 @@ from __future__ import annotations
 import dataclasses
 
 from flax import linen as nn
+from gemma import peft
 import jax
 import jax.numpy as jnp
 
@@ -291,3 +302,220 @@ def compute_nf4_indices_and_scales(
   block_scales = block_scales.reshape((num_blocks, 1)).astype(jnp.float32)
 
   return indices, block_scales
+
+
+# ===========================================================================
+# NF4-quantized Einsum with LoRA
+# ===========================================================================
+
+
+class NF4QuantizedLoraEinsum(nn.Module):
+  r"""Einsum with NF4-quantized frozen base weight and LoRA adapter.
+
+  The base weight tensor :math:`W` of arbitrary shape is flattened to 1-D,
+  partitioned into blocks of ``block_size`` elements, and each block is
+  independently quantized to 4-bit NormalFloat.  This makes the module a
+  drop-in replacement for a ``gemma4_layers.Einsum`` (or ``ClippedEinsum``)
+  inside an attention block.
+
+  At each forward pass the base weight is dequantised, the input is
+  projected via the given einsum equation, and a LoRA correction is added:
+
+  .. math::
+
+      y = \text{einsum}(\text{eqn}, x, W_{\text{dequant}})
+          + \frac{\alpha}{r} \cdot
+            \text{einsum}(\text{lora\_eqn}, x, A, B)
+
+  The base-weight parameters (``nf4_indices``, ``block_scales``) are
+  **frozen**.  Only the LoRA matrices receive gradient updates.
+
+  Attributes:
+    weight_shape: Shape of the original Einsum weight tensor (e.g.
+      ``(num_heads, features, key_size)`` for a Q-projection).
+    rank: LoRA rank ``r``.
+    alpha: LoRA scaling factor.
+    block_size: Number of elements per NF4 quantisation block.  The total
+      number of elements in the weight must be divisible by this value.
+      Default 64.
+    dtype: Computation dtype.  Default ``jnp.bfloat16``.
+    lora_a_init: Initializer for the LoRA ``A`` matrix.  Default
+      ``kaiming_uniform``.
+    lora_b_init: Initializer for the LoRA ``B`` matrix.  Default ``zeros``.
+  """
+
+  _: dataclasses.KW_ONLY
+
+  weight_shape: tuple[int, ...]
+
+  # LoRA ----------------------------------------------------------------
+  rank: int
+  alpha: float
+
+  # NF4 -----------------------------------------------------------------
+  block_size: int = _DEFAULT_BLOCK_SIZE
+
+  # Dtype / init --------------------------------------------------------
+  dtype: jnp.dtype = jnp.bfloat16
+  lora_a_init: nn.initializers.Initializer = nn.initializers.kaiming_uniform()
+  lora_b_init: nn.initializers.Initializer = nn.initializers.zeros_init()
+
+  # --------------------------------------------------------------------
+  # Setup
+  # --------------------------------------------------------------------
+
+  def setup(self):
+    """Validates dimensions and registers NF4 base-weight parameters."""
+    total_elements = _prod(self.weight_shape)
+    if total_elements % self.block_size != 0:
+      raise ValueError(
+          f'Total elements in weight_shape {self.weight_shape} '
+          f'({total_elements}) must be divisible by '
+          f'block_size ({self.block_size}).'
+      )
+
+    num_blocks = total_elements // self.block_size
+
+    # --- Frozen NF4 base-weight parameters --------------------------------
+    self._nf4_indices = self.param(
+        'nf4_indices',
+        nn.initializers.zeros_init(),
+        self.weight_shape,
+        jnp.uint8,
+    )
+
+    self._block_scales = self.param(
+        'block_scales',
+        nn.initializers.ones_init(),
+        (num_blocks, 1),
+        jnp.float32,
+    )
+
+  # --------------------------------------------------------------------
+  # Dequantisation
+  # --------------------------------------------------------------------
+
+  def _dequantize_weight(self) -> jax.Array:
+    """Dequantise the NF4 base weight to its original shape.
+
+    Returns:
+      A ``float32`` array of shape ``self.weight_shape``.
+    """
+    # 1.  Look up each index in the NF4 table.
+    nf4_values = jnp.take(_NF4_LEVELS, self._nf4_indices.astype(jnp.int32))
+
+    # 2.  Flatten → (num_blocks, block_size).
+    total_elements = nf4_values.size
+    num_blocks = total_elements // self.block_size
+    flat = nf4_values.reshape((num_blocks, self.block_size))
+
+    # 3.  Broadcast per-block scales: (num_blocks, block_size) * (num_blocks, 1).
+    scaled = flat * self._block_scales
+
+    # 4.  Reshape back to the original weight shape.
+    return scaled.reshape(self.weight_shape)
+
+  # --------------------------------------------------------------------
+  # Forward pass
+  # --------------------------------------------------------------------
+
+  @nn.compact
+  def __call__(self, eqn: str, x: jax.Array) -> jax.Array:
+    """Forward pass.
+
+    Args:
+      eqn: Einsum equation string (e.g. ``'BTD,NDH->BTNH'``).
+      x: Input array.
+
+    Returns:
+      Output array from the einsum operation with LoRA correction added.
+    """
+    x = x.astype(self.dtype)
+
+    # ---- base path (frozen, NF4-dequantised) -------------------------
+    weight = self._dequantize_weight().astype(self.dtype)
+    base_out = jnp.einsum(eqn, x, weight)
+
+    # ---- LoRA path (trainable) ---------------------------------------
+    adapter = peft.LoRAEinsumAdapter(
+        name='lora',
+        rank=self.rank,
+        dtype=self.dtype,
+        einsum_str=eqn,
+        shape=self.weight_shape,
+    )
+    scale = self.alpha / self.rank
+    return base_out + adapter(x) * scale
+
+
+# ===========================================================================
+# Utility: convert a pre-trained Einsum weight → NF4 storage format
+# ===========================================================================
+
+
+def compute_nf4_einsum_indices_and_scales(
+    weight: jax.Array,
+    block_size: int = _DEFAULT_BLOCK_SIZE,
+) -> tuple[jax.Array, jax.Array]:
+  """Quantize an Einsum weight tensor (any shape) into NF4 format.
+
+  This is a **one-shot pre-processing** helper for Einsum weights.  The
+  weight is flattened, partitioned into blocks along the leading (flattened)
+  dimension, and each block is independently quantized.
+
+  Args:
+    weight: Float weight tensor of arbitrary shape (e.g. ``(N, H, D)``).
+    block_size: Number of elements per quantisation block.  The total
+      number of elements must be divisible by ``block_size``.
+
+  Returns:
+    A tuple ``(indices, scales)`` where:
+
+    * ``indices`` — ``uint8`` array of the same shape as ``weight``.
+    * ``scales`` — ``float32`` array of shape ``(num_blocks, 1)``.
+  """
+  original_shape = weight.shape
+  total_elements = _prod(original_shape)
+  if total_elements % block_size != 0:
+    raise ValueError(
+        f'Total elements in weight shape {original_shape} '
+        f'({total_elements}) must be divisible by '
+        f'block_size ({block_size}).'
+    )
+
+  num_blocks = total_elements // block_size
+
+  # 1.  Flatten and reshape to blocks: (num_blocks, block_size).
+  flat = weight.reshape((num_blocks, block_size))
+
+  # 2.  Per-block absolute-maximum scale.
+  block_scales = jnp.max(
+      jnp.abs(flat), axis=1, keepdims=True
+  )  # (num_blocks, 1)
+  block_scales = jnp.maximum(block_scales, 1e-8)
+
+  # 3.  Normalise each block to [-1, 1].
+  normalized = flat / block_scales  # (num_blocks, block_size)
+
+  # 4.  Nearest-neighbour quantisation against the NF4 table.
+  diff = jnp.abs(normalized[..., None] - _NF4_LEVELS)  # (num_blocks, block_size, 16)
+  indices = jnp.argmin(diff, axis=-1).astype(jnp.uint8)  # (num_blocks, block_size)
+
+  # 5.  Reshape indices back to the original weight shape.
+  indices = indices.reshape(original_shape)
+  block_scales = block_scales.astype(jnp.float32)
+
+  return indices, block_scales
+
+
+# ===========================================================================
+# Internal helpers
+# ===========================================================================
+
+
+def _prod(shape: tuple[int, ...]) -> int:
+  """Return the product of a tuple of integers."""
+  result = 1
+  for s in shape:
+    result *= s
+  return result

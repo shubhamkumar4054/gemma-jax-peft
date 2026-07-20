@@ -17,4 +17,6 @@
 # pylint: disable=g-importing-member
 
 from gemma.gm.peft.lora_layers import NF4QuantizedLoraLinear
+from gemma.gm.peft.lora_layers import NF4QuantizedLoraEinsum
 from gemma.gm.peft.lora_layers import compute_nf4_indices_and_scales
+from gemma.gm.peft.lora_layers import compute_nf4_einsum_indices_and_scales

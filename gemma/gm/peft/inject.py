@@ -14,9 +14,12 @@
 
 """PEFT injection for Gemma 4 models.
 
-Provides ``inject_peft`` which wraps a Gemma 4 model, selectively replacing
-attention Einsum projections with LoRA-augmented versions that include the
-standard ``(alpha / rank)`` scaling.
+Provides two graph-rewrite entry points:
+
+* ``inject_peft`` — wraps attention Einsum projections with float-LoRA
+  adapters (standard LoRA with ``alpha / rank`` scaling).
+* ``inject_qlora`` — wraps attention Einsum projections with NF4-quantized
+  base weights and LoRA adapters (QLoRA-style weight-only quantization).
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from flax import linen as nn
 from gemma import peft
 from gemma.gm.nn.gemma4 import _layers as gemma4_layers
 from gemma.gm.nn.gemma4 import _modules as gemma4_modules
+from gemma.gm.peft.lora_layers import NF4QuantizedLoraEinsum
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -81,10 +85,73 @@ def inject_peft(
     to the original model so that ``.config``, ``.INFO``, ``init_cache``, …
     all work transparently.
   """
+
+  def _wrapper_factory(module: nn.Module) -> nn.Module:
+    return _ScaledLoRAEinsum(
+        rank=rank,
+        alpha=alpha,
+        dtype=dtype,
+        wrapped=module,
+    )
+
+  return _build_injected_model(model, _wrapper_factory)
+
+
+def inject_qlora(
+    model: nn.Module,
+    *,
+    rank: int,
+    alpha: float,
+    block_size: int = 64,
+    dtype: jnp.dtype = jnp.bfloat16,
+) -> nn.Module:
+  """Inject NF4-quantized LoRA (QLoRA) into a Gemma 4 model's attention.
+
+  Like :func:`inject_peft`, but replaces each attention Einsum with an
+  :class:`NF4QuantizedLoraEinsum` whose **base weight is stored in 4-bit
+  NormalFloat format** and dequantized on the fly.  A standard LoRA adapter
+  supplies the trainable correction.
+
+  The base-weight parameters (``nf4_indices``, ``block_scales``) are frozen.
+  Only the LoRA matrices ``A`` and ``B`` receive gradient updates.
+
+  Args:
+    model: A Gemma 4 model instance.
+    rank: LoRA rank ``r``.
+    alpha: LoRA scaling factor.
+    block_size: Number of elements per NF4 quantisation block.  The total
+      number of elements in each Einsum weight must be divisible by this
+      value.  Default 64.
+    dtype: Computation dtype.  Default ``jnp.bfloat16``.
+
+  Returns:
+    A wrapped ``nn.Module`` with NF4-quantized attention projections.
+  """
+
+  def _wrapper_factory(module: nn.Module) -> nn.Module:
+    return NF4QuantizedLoraEinsum(
+        weight_shape=module.shape,
+        rank=rank,
+        alpha=alpha,
+        block_size=block_size,
+        dtype=dtype,
+    )
+
+  return _build_injected_model(model, _wrapper_factory)
+
+
+# ===========================================================================
+# Internal: shared model-wrapper builder
+# ===========================================================================
+
+
+def _build_injected_model(
+    model: nn.Module,
+    wrapper_factory: Callable[[nn.Module], nn.Module],
+) -> nn.Module:
+  """Build a ``_PeftModel`` that runs the interceptor with *wrapper_factory*."""
   interceptor = _AttentionEinsumInterceptor(
-      rank=rank,
-      alpha=alpha,
-      dtype=dtype,
+      wrapper_factory=wrapper_factory,
   )
 
   class _PeftModel(nn.Module):
@@ -115,18 +182,18 @@ class _AttentionEinsumInterceptor(epy.ContextManager):
 
   Caches replacement decisions by module ``id()`` (same strategy as
   ``peft.ModuleInterceptor``) to avoid infinite recursion.
+
+  Attributes:
+    _wrapper_factory: Callable ``(module) -> nn.Module`` that creates the
+      replacement wrapper for each targeted Einsum.
   """
 
   def __init__(
       self,
       *,
-      rank: int,
-      alpha: float,
-      dtype: jnp.dtype,
+      wrapper_factory: Callable[[nn.Module], nn.Module],
   ):
-    self._rank = rank
-    self._alpha = alpha
-    self._dtype = dtype
+    self._wrapper_factory = wrapper_factory
 
     # --- mutable state (reset per context-manager entry) ---
     self._modules_to_replace: dict[int, _CachedReplace] = {}
@@ -257,15 +324,10 @@ class _AttentionEinsumInterceptor(epy.ContextManager):
     #   3. kv_einsum / k_einsum  (KV or K projection)
     # All three are wrapped unconditionally — the k_eq_v distinction is
     # handled naturally: when k_eq_v=True there is a single k_einsum
-    # (positions 3), and when k_eq_v=False there is a kv_einsum (also
+    # (position 3), and when k_eq_v=False there is a kv_einsum (also
     # position 3).  In both cases we wrap what exists.
     if 1 <= self._attn_einsum_count <= 3:
-      return _ScaledLoRAEinsum(
-          rank=self._rank,
-          alpha=self._alpha,
-          dtype=self._dtype,
-          wrapped=module,
-      )
+      return self._wrapper_factory(module)
 
     return module
 
