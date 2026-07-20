@@ -32,3 +32,4 @@ with _epy.lazy_api_imports(globals()):
   from gemma.gm import testing
   from gemma.gm import typing
   from gemma import peft
+  from gemma.gm.peft.inject import inject_peft
